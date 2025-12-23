@@ -14,6 +14,13 @@ fn main() -> eframe::Result<()> {
     )
 }
 
+#[derive(PartialEq, Eq)]
+enum Tool {
+    Pan,
+    Select,
+    Box,
+}
+
 struct MyApp {
     boxes: Vec<egui::Rect>,
     /// Pan offset: Screen = World + Pan
@@ -23,6 +30,7 @@ struct MyApp {
     /// We can query ctx.style().visuals.dark_mode, but let's keep a local toggle state if we want to force it
     /// Or just toggle the global style.
     dark_mode: bool,
+    tool: Tool,
 }
 
 impl MyApp {
@@ -38,63 +46,87 @@ impl MyApp {
             pan: egui::Vec2::ZERO,
             current_box_start: None,
             dark_mode: true,
+            tool: Tool::Box,
         }
     }
 }
 
 impl eframe::App for MyApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // --- Top Toolbar ---
-        egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                 if ui.button(if self.dark_mode { "☀ Light" } else { "🌙 Dark" }).clicked() {
-                     self.dark_mode = !self.dark_mode;
-                     if self.dark_mode {
-                         ctx.set_visuals(egui::Visuals::dark());
-                     } else {
-                         ctx.set_visuals(egui::Visuals::light());
-                     }
-                 }
-                 ui.label("RMB+drag: pan. LMB+drag: draw boxes.");
+        // --- Toolbar ---
+        let toolbar_width = 300.0;
+        let toolbar_rect = egui::Rect::from_min_size(
+             ctx.screen_rect().center_top() + egui::vec2(-toolbar_width / 2.0, 10.0), 
+             egui::vec2(toolbar_width, 40.0)
+        );
+        
+        egui::Window::new("Toolbar")
+            .fixed_rect(toolbar_rect)
+            .title_bar(false)
+            .resizable(false)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.tool, Tool::Pan, "✋ Pan");
+                    ui.selectable_value(&mut self.tool, Tool::Select, "↗ Select");
+                    ui.selectable_value(&mut self.tool, Tool::Box, "⬜ Box");
+                    
+                    ui.separator();
+                    
+                    if ui.button(if self.dark_mode { "☀" } else { "🌙" }).clicked() {
+                         self.dark_mode = !self.dark_mode;
+                         if self.dark_mode {
+                             ctx.set_visuals(egui::Visuals::dark());
+                         } else {
+                             ctx.set_visuals(egui::Visuals::light());
+                         }
+                    }
+                });
             });
-        });
 
         // --- Central Canvas ---
         egui::CentralPanel::default().show(ctx, |ui| {
             // We want a canvas that fills the available space
             let (response, painter) = ui.allocate_painter(ui.available_size_before_wrap(), egui::Sense::drag());
 
-            // 1. Handle Panning (Right Mouse Button)
-            // We check secondary_clicked/dragged on the response or input directly for global feeling
+            // 1. Handle Panning
+            // Right mouse always pans
             if response.dragged_by(egui::PointerButton::Secondary) {
+                self.pan += response.drag_delta();
+            }
+            // Left mouse pans if in Pan tool
+            if self.tool == Tool::Pan && response.dragged_by(egui::PointerButton::Primary) {
                 self.pan += response.drag_delta();
             }
 
             // 2. Handle Box Drawing (Left Mouse Button)
-            // Screen position of the mouse
             let pointer_pos = response.interact_pointer_pos();
             
-            if let Some(mouse_pos) = pointer_pos {
-                 // Convert Screen -> World: World = Screen - Pan
-                 let world_pos = mouse_pos - self.pan;
+            if self.tool == Tool::Box {
+                if let Some(mouse_pos) = pointer_pos {
+                     let world_pos = mouse_pos - self.pan;
 
-                 if response.drag_started_by(egui::PointerButton::Primary) {
-                     self.current_box_start = Some(world_pos);
-                 }
-            }
-            
-            if response.drag_stopped_by(egui::PointerButton::Primary) && self.current_box_start.is_some() {
-                 if let Some(start) = self.current_box_start {
-                     if let Some(mouse_pos) = pointer_pos {
-                         let end = mouse_pos - self.pan;
-                         let rect = egui::Rect::from_two_pos(start, end);
-                         // precise sizing check?
-                         if rect.width() > 1.0 && rect.height() > 1.0 {
-                             self.boxes.push(rect);
+                     if response.drag_started_by(egui::PointerButton::Primary) {
+                         self.current_box_start = Some(world_pos);
+                     }
+                }
+                
+                if response.drag_stopped_by(egui::PointerButton::Primary) && self.current_box_start.is_some() {
+                     if let Some(start) = self.current_box_start {
+                         if let Some(mouse_pos) = pointer_pos {
+                             let end = mouse_pos - self.pan;
+                             let rect = egui::Rect::from_two_pos(start, end);
+                             // precise sizing check?
+                             if rect.width() > 1.0 && rect.height() > 1.0 {
+                                 self.boxes.push(rect);
+                             }
                          }
                      }
-                 }
-                 self.current_box_start = None;
+                     self.current_box_start = None;
+                }
+            } else {
+                // If we switched tools while drawing, cancel
+                self.current_box_start = None;
             }
 
             // 3. Render
