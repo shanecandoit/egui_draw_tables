@@ -1,4 +1,5 @@
 use eframe::egui;
+use std::collections::HashSet;
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
@@ -31,6 +32,10 @@ struct MyApp {
     /// Or just toggle the global style.
     dark_mode: bool,
     tool: Tool,
+    
+    // Selection state
+    selected_indices: HashSet<usize>,
+    selection_start: Option<egui::Pos2>,
 }
 
 impl MyApp {
@@ -47,12 +52,22 @@ impl MyApp {
             current_box_start: None,
             dark_mode: true,
             tool: Tool::Box,
+            selected_indices: HashSet::new(),
+            selection_start: None,
         }
     }
 }
 
 impl eframe::App for MyApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // --- Hotkeys ---
+        if ctx.input(|i| i.key_pressed(egui::Key::Num1)) {
+            self.tool = Tool::Select;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Num2)) {
+            self.tool = Tool::Box;
+        }
+
         // --- Toolbar ---
         let toolbar_width = 300.0;
         let toolbar_rect = egui::Rect::from_min_size(
@@ -68,8 +83,8 @@ impl eframe::App for MyApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.tool, Tool::Pan, "✋ Pan");
-                    ui.selectable_value(&mut self.tool, Tool::Select, "↗ Select");
-                    ui.selectable_value(&mut self.tool, Tool::Box, "⬜ Box");
+                    ui.selectable_value(&mut self.tool, Tool::Select, "↗ Select (1)");
+                    ui.selectable_value(&mut self.tool, Tool::Box, "⬜ Box (2)");
                     
                     ui.separator();
                     
@@ -88,6 +103,8 @@ impl eframe::App for MyApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             // We want a canvas that fills the available space
             let (response, painter) = ui.allocate_painter(ui.available_size_before_wrap(), egui::Sense::drag());
+            
+            let pointer_pos = response.interact_pointer_pos();
 
             // 1. Handle Panning
             // Right mouse always pans
@@ -99,15 +116,15 @@ impl eframe::App for MyApp {
                 self.pan += response.drag_delta();
             }
 
-            // 2. Handle Box Drawing (Left Mouse Button)
-            let pointer_pos = response.interact_pointer_pos();
-            
+            // 2. Handle Tools (Box & Select)
             if self.tool == Tool::Box {
                 if let Some(mouse_pos) = pointer_pos {
                      let world_pos = mouse_pos - self.pan;
 
                      if response.drag_started_by(egui::PointerButton::Primary) {
                          self.current_box_start = Some(world_pos);
+                         // Deselect when starting to draw a new box?
+                         self.selected_indices.clear();
                      }
                 }
                 
@@ -116,7 +133,6 @@ impl eframe::App for MyApp {
                          if let Some(mouse_pos) = pointer_pos {
                              let end = mouse_pos - self.pan;
                              let rect = egui::Rect::from_two_pos(start, end);
-                             // precise sizing check?
                              if rect.width() > 1.0 && rect.height() > 1.0 {
                                  self.boxes.push(rect);
                              }
@@ -124,20 +140,47 @@ impl eframe::App for MyApp {
                      }
                      self.current_box_start = None;
                 }
+            } else if self.tool == Tool::Select {
+                if let Some(mouse_pos) = pointer_pos {
+                     let world_pos = mouse_pos - self.pan;
+
+                     if response.drag_started_by(egui::PointerButton::Primary) {
+                         self.selection_start = Some(world_pos);
+                         if !ctx.input(|i| i.modifiers.shift) {
+                             self.selected_indices.clear();
+                         }
+                     }
+                }
+                
+                if response.drag_stopped_by(egui::PointerButton::Primary) && self.selection_start.is_some() {
+                    // Finalize selection
+                    if let Some(start) = self.selection_start {
+                        if let Some(mouse_pos) = pointer_pos {
+                            let end = mouse_pos - self.pan;
+                            let selection_rect = egui::Rect::from_two_pos(start, end);
+                            
+                            // Find intersecting boxes
+                            for (i, box_rect) in self.boxes.iter().enumerate() {
+                                if selection_rect.intersects(*box_rect) {
+                                    self.selected_indices.insert(i);
+                                }
+                            }
+                        }
+                    }
+                    self.selection_start = None;
+                }
             } else {
-                // If we switched tools while drawing, cancel
+                // If we switched tools while interacting, cancel
                 self.current_box_start = None;
+                self.selection_start = None;
             }
 
             // 3. Render
             
-            // Draw a faint grid to show movement
+            // Draw a faint grid
             let grid_size = 50.0;
             let scroll_offset = self.pan;
             let visible_rect = ui.clip_rect(); // Use clip_rect to know what's visible
-            
-            // Background grid: just iterate over screen coordinates and apply offset modulo
-            // Start x: modulo of pan.x
             
             let grid_color = ui.visuals().weak_text_color().linear_multiply(0.2);
             let grid_stroke = egui::Stroke::new(1.0, grid_color);
@@ -165,26 +208,40 @@ impl eframe::App for MyApp {
             }
 
             // Draw all existing boxes
-            // World Rect -> Screen Rect: Rect.translate(Pan)
-            let stroke = egui::Stroke::new(2.0, ui.visuals().text_color());
+            let default_stroke = egui::Stroke::new(2.0, ui.visuals().text_color());
+            let selected_stroke = egui::Stroke::new(3.0, egui::Color32::from_rgb(100, 150, 255)); // Blueish
             
-            for box_rect in &self.boxes {
+            for (i, box_rect) in self.boxes.iter().enumerate() {
                 let screen_rect = box_rect.translate(self.pan);
-                // Only draw if visible? Optimization optional for now.
+                
+                let stroke = if self.selected_indices.contains(&i) {
+                    selected_stroke
+                } else {
+                    default_stroke
+                };
+                
                 painter.rect_stroke(screen_rect, 0.0, stroke);
             }
 
             // Draw current box being dragged
             if let Some(start) = self.current_box_start {
                 if let Some(mouse_pos) = ctx.pointer_latest_pos() {
-                    // We use the raw mouse pos here for the 'end' so it feels responsive
-                    // But we need to ensure consistency. 
-                    // 'start' is World. 'mouse_pos' is Screen.
-                    // Screen Start = Start + Pan
+                    let screen_start = start + self.pan;
+                    let screen_rect = egui::Rect::from_two_pos(screen_start, mouse_pos);
+                    painter.rect_stroke(screen_rect, 0.0, egui::Stroke::new(1.0, ui.visuals().warn_fg_color));
+                }
+            }
+            
+            // Draw current selection rect
+            if let Some(start) = self.selection_start {
+                 if let Some(mouse_pos) = ctx.pointer_latest_pos() {
                     let screen_start = start + self.pan;
                     let screen_rect = egui::Rect::from_two_pos(screen_start, mouse_pos);
                     
-                    painter.rect_stroke(screen_rect, 0.0, egui::Stroke::new(1.0, ui.visuals().warn_fg_color));
+                    let fill_color = egui::Color32::from_rgba_unmultiplied(100, 150, 255, 50); // Semi-transparent blue
+                    let stroke_color = egui::Color32::from_rgb(100, 150, 255);
+                    
+                    painter.rect(screen_rect, 0.0, fill_color, egui::Stroke::new(1.0, stroke_color));
                 }
             }
         });
@@ -197,6 +254,7 @@ impl eframe::App for MyApp {
             .show(ctx, |ui| {
                 ui.label(format!("FPS: {:.1}", 1.0 / ctx.input(|i| i.stable_dt)));
                 ui.label(format!("Boxes: {}", self.boxes.len()));
+                ui.label(format!("Selected: {}", self.selected_indices.len()));
                 ui.label(format!("Pan: {:.1}, {:.1}", self.pan.x, self.pan.y));
             });
     }
