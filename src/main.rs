@@ -209,18 +209,64 @@ impl eframe::App for MyApp {
 
             // Draw all existing boxes
             let default_stroke = egui::Stroke::new(2.0, ui.visuals().text_color());
-            let selected_stroke = egui::Stroke::new(3.0, egui::Color32::from_rgb(100, 150, 255)); // Blueish
+
+            
+            let mut selection_bounds = egui::Rect::NOTHING;
             
             for (i, box_rect) in self.boxes.iter().enumerate() {
                 let screen_rect = box_rect.translate(self.pan);
                 
-                let stroke = if self.selected_indices.contains(&i) {
-                    selected_stroke
-                } else {
-                    default_stroke
-                };
+                // Draw the box content/border itself
+                painter.rect_stroke(screen_rect, 0.0, default_stroke);
                 
-                painter.rect_stroke(screen_rect, 0.0, stroke);
+                if self.selected_indices.contains(&i) {
+                     // Extend the selection bounds for the group dashed line
+                     selection_bounds = selection_bounds.union(screen_rect);
+                     
+                     // Draw individual selection border
+                     // Expand by a couple of pixels to draw "around" the box
+                     let selection_rect = screen_rect.expand(2.0);
+                     let selection_color = egui::Color32::from_rgba_unmultiplied(100, 150, 255, 128);
+                     painter.rect_stroke(selection_rect, 0.0, egui::Stroke::new(2.0, selection_color));
+                }
+            }
+
+            // Draw dashed rectangle around selection if multiple items selected
+            if self.selected_indices.len() > 1 && selection_bounds.is_positive() {
+                 let margin = 5.0;
+                 let rect = selection_bounds.expand(margin);
+                 let stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(150, 200, 255));
+                 let dash_len = 5.0;
+                 let gap_len = 5.0;
+                 
+                 // Helper to draw dashed line
+                 let draw_dashed_line = |p1: egui::Pos2, p2: egui::Pos2| {
+                     let vec = p2 - p1;
+                     let len = vec.length();
+                     let dir = vec / len;
+                     let mut current_len = 0.0;
+                     
+                     while current_len < len {
+                         let next_len = (current_len + dash_len).min(len);
+                         painter.line_segment(
+                             [p1 + dir * current_len, p1 + dir * next_len],
+                             stroke,
+                         );
+                         current_len += dash_len + gap_len;
+                     }
+                 };
+
+                 // Draw 4 sides
+                 let min = rect.min;
+                 let max = rect.max;
+                 // Top
+                 draw_dashed_line(min, egui::pos2(max.x, min.y));
+                 // Right
+                 draw_dashed_line(egui::pos2(max.x, min.y), max);
+                 // Bottom
+                 draw_dashed_line(max, egui::pos2(min.x, max.y));
+                 // Left
+                 draw_dashed_line(egui::pos2(min.x, max.y), min);
             }
 
             // Draw current box being dragged
