@@ -36,6 +36,10 @@ struct MyApp {
     // Selection state
     selected_indices: HashSet<usize>,
     selection_start: Option<egui::Pos2>,
+    
+    // Drag/Move state
+    is_dragging_box: bool,
+    drag_start: Option<egui::Pos2>,
 }
 
 impl MyApp {
@@ -54,6 +58,8 @@ impl MyApp {
             tool: Tool::Box,
             selected_indices: HashSet::new(),
             selection_start: None,
+            is_dragging_box: false,
+            drag_start: None,
         }
     }
 }
@@ -142,37 +148,132 @@ impl eframe::App for MyApp {
                 }
             } else if self.tool == Tool::Select {
                 if let Some(mouse_pos) = pointer_pos {
-                     let world_pos = mouse_pos - self.pan;
+                    let world_pos = mouse_pos - self.pan;
+                    
+                    // --- Hit Testing ---
+                    // Find the top-most box under the cursor
+                    // We check edges first, then bodies
+                    let mut hovered_box = None; // (index, is_edge)
+                    let margin = 5.0; // Margin for edge detection
 
-                     if response.drag_started_by(egui::PointerButton::Primary) {
-                         self.selection_start = Some(world_pos);
-                         if !ctx.input(|i| i.modifiers.shift) {
-                             self.selected_indices.clear();
+                    for (i, box_rect) in self.boxes.iter().enumerate().rev() {
+                         let rect = *box_rect;
+                         let expanded = rect.expand(margin);
+                         let shrunk = rect.shrink(margin);
+
+                         if expanded.contains(world_pos) {
+                             if !shrunk.contains(world_pos) {
+                                 // On edge
+                                 hovered_box = Some((i, true));
+                                 break;
+                             } else if rect.contains(world_pos) {
+                                 // On body
+                                 if hovered_box.is_none() {
+                                      hovered_box = Some((i, false));
+                                      // Don't break yet, finding edge of another box on top > body of this box?
+                                      // Actually, simplified logic: Topmost box wins. 
+                                      // If we stand on body of top box, we hit body. 
+                                      break; 
+                                 }
+                             }
                          }
-                     }
-                }
-                
-                if response.drag_stopped_by(egui::PointerButton::Primary) && self.selection_start.is_some() {
-                    // Finalize selection
-                    if let Some(start) = self.selection_start {
-                        if let Some(mouse_pos) = pointer_pos {
-                            let end = mouse_pos - self.pan;
-                            let selection_rect = egui::Rect::from_two_pos(start, end);
+                    }
+
+                    // --- Cursor Logic ---
+                    if !self.is_dragging_box && self.selection_start.is_none() {
+                         if let Some((idx, is_edge)) = hovered_box {
+                             if is_edge {
+                                 ctx.set_cursor_icon(egui::CursorIcon::Move);
+                             } else if self.selected_indices.contains(&idx) {
+                                 // Body of selected box
+                                 ctx.set_cursor_icon(egui::CursorIcon::Move);
+                             }
+                         }
+                    } else if self.is_dragging_box {
+                        ctx.set_cursor_icon(egui::CursorIcon::Move);
+                    }
+
+                    // --- Interaction Logic ---
+                    if response.drag_started_by(egui::PointerButton::Primary) {
+                        if let Some((idx, is_edge)) = hovered_box {
+                            let is_selected = self.selected_indices.contains(&idx);
                             
-                            // Find intersecting boxes
-                            for (i, box_rect) in self.boxes.iter().enumerate() {
-                                if selection_rect.intersects(*box_rect) {
-                                    self.selected_indices.insert(i);
+                            // Condition to start moving:
+                            // 1. Click on Edge (regardless of selection)
+                            // 2. Click on Body of ALREADY selected box
+                            if is_edge || is_selected {
+                                self.is_dragging_box = true;
+                                self.drag_start = Some(world_pos);
+                                
+                                // If not selected (clicked edge of unselected), select it
+                                // If shift is properly handled, we might want to add to selection?
+                                // For now, if unselected, just select it exclusively or add if shift?
+                                // Prompt said: "if i hover over the edge of a non selected box my mouse turns into a move cursor."
+                                // implying we can move it. Usually moving implies selecting.
+                                if !is_selected {
+                                     if !ctx.input(|i| i.modifiers.shift) {
+                                         self.selected_indices.clear();
+                                     }
+                                     self.selected_indices.insert(idx);
+                                }
+                            } else {
+                                // Clicked on body of unselected box -> Start marquee
+                                self.selection_start = Some(world_pos);
+                                if !ctx.input(|i| i.modifiers.shift) {
+                                    self.selected_indices.clear();
+                                }
+                            }
+                        } else {
+                            // Clicked on empty space -> Start marquee
+                            self.selection_start = Some(world_pos);
+                            if !ctx.input(|i| i.modifiers.shift) {
+                                self.selected_indices.clear();
+                            }
+                        }
+                    }
+                    
+                    // --- Dragging Action ---
+                    if self.is_dragging_box {
+                        if response.dragged_by(egui::PointerButton::Primary) {
+                            let delta = response.drag_delta();
+                            for idx in &self.selected_indices {
+                                if let Some(rect) = self.boxes.get_mut(*idx) {
+                                    *rect = rect.translate(delta);
                                 }
                             }
                         }
                     }
-                    self.selection_start = None;
+                }
+                
+                // Stop dragging
+                if response.drag_stopped_by(egui::PointerButton::Primary) {
+                    self.is_dragging_box = false;
+                    self.drag_start = None;
+                    
+                    // Marquee logic
+                    if self.selection_start.is_some() {
+                         // Finalize selection
+                         if let Some(start) = self.selection_start {
+                             if let Some(mouse_pos) = pointer_pos {
+                                 let end = mouse_pos - self.pan;
+                                 let selection_rect = egui::Rect::from_two_pos(start, end);
+                                 
+                                 // Find intersecting boxes
+                                 for (i, box_rect) in self.boxes.iter().enumerate() {
+                                     if selection_rect.intersects(*box_rect) {
+                                         self.selected_indices.insert(i);
+                                     }
+                                 }
+                             }
+                         }
+                         self.selection_start = None;
+                    }
                 }
             } else {
                 // If we switched tools while interacting, cancel
                 self.current_box_start = None;
                 self.selection_start = None;
+                self.is_dragging_box = false;
             }
 
             // 3. Render
